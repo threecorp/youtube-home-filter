@@ -14,44 +14,70 @@
 
   let settings = { ...DEFAULT_SETTINGS };
 
-  // ─── DOM Selectors ────────────────────────────────────────────────
-  // YouTube migrated class names from BEM (e.g. "foo-bar__baz-qux") to
-  // camelCase (e.g. "fooBarBazQux").  We define each selector once in
-  // BEM form and auto-derive the camelCase variant so both work.
+  // ─── DOM Lookup ───────────────────────────────────────────────────
+  // YouTube renames its classes and reshuffles the markup regularly, so a
+  // video's metadata is located by a name compared without its naming
+  // convention, and then read by what the text says, not by which class or
+  // row holds it.
+
+  const VIDEO_CARD = "ytd-rich-item-renderer";
+
+  // Names of the element that wraps channel, view count and publish date.
+  const METADATA_CONTAINERS = [
+    "yt-content-metadata-view-model", // home page, sidebar
+    "metadata-line", // legacy layout
+  ].map(normalizeName);
 
   /**
-   * Convert a BEM-style class name to its camelCase equivalent.
-   * e.g. "yt-content-metadata-view-model__metadata-row"
-   *    → "ytContentMetadataViewModelMetadataRow"
+   * Drop separators and case, so every naming convention compares equal:
+   * "foo-bar__baz", "fooBarBaz", "FooBarBaz", "foo_bar_baz", "FOO_BAR_BAZ",
+   * "Foo-Bar-Baz" ... → "foobarbaz"
    */
-  function bemToCamel(bemClass) {
-    return bemClass
-      .replace(/__/g, "-")
-      .replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  function normalizeName(name) {
+    return name.replace(/[^a-z0-9]/gi, "").toLowerCase();
   }
 
   /**
-   * Build a selector pair [camelCase, BEM] from a BEM class name.
+   * Find the metadata container by tag name, id or class, in any naming
+   * convention and with any prefix or suffix (modifier, CSS Modules hash).
    */
-  function selectorPair(bemClass) {
-    return ["." + bemToCamel(bemClass), "." + bemClass];
-  }
-
-  const SELECTORS = {
-    metadataRow:  selectorPair("yt-content-metadata-view-model__metadata-row"),
-    metadataText: selectorPair("yt-content-metadata-view-model__metadata-text"),
-  };
-
-  /**
-   * Try each selector in order and return the first non-empty result.
-   * Falls back to an empty NodeList if none match.
-   */
-  function queryWithFallback(root, selectors) {
-    for (const selector of selectors) {
-      const result = root.querySelectorAll(selector);
-      if (result.length > 0) return result;
+  function findMetadataContainer(card) {
+    for (const el of card.querySelectorAll("*")) {
+      const names = [el.localName, el.id, ...el.classList].map(normalizeName);
+      if (names.some((n) => METADATA_CONTAINERS.some((c) => n.includes(c)))) {
+        return el;
+      }
     }
-    return root.querySelectorAll(selectors[0]); // empty NodeList
+    return null;
+  }
+
+  /**
+   * List the texts under root in document order as { text, label }.
+   * label is the aria-label that spells the text out, e.g. "4,910回視聴"
+   * for "4910", or the text itself when there is none.
+   */
+  function collectTexts(root) {
+    const parts = [];
+    for (const el of root.querySelectorAll("*")) {
+      const text = [...el.childNodes]
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.data)
+        .join("")
+        .trim();
+      if (!/[\p{L}\p{N}]/u.test(text)) continue; // blank or delimiter
+
+      // The label may sit on a wrapper, as long as it wraps only this text
+      let labelled = el;
+      while (
+        !labelled.hasAttribute("aria-label") &&
+        labelled.parentElement !== root &&
+        labelled.parentElement.textContent.trim() === text
+      ) {
+        labelled = labelled.parentElement;
+      }
+      parts.push({ text, label: labelled.getAttribute("aria-label") || text });
+    }
+    return parts;
   }
 
   // ─── Home Page Detection ──────────────────────────────────────────
@@ -74,55 +100,42 @@
 
   // ─── View Count Parsing ───────────────────────────────────────────
 
-  const VIEW_COUNT_MULTIPLIERS_EN = {
-    K: 1_000,
-    M: 1_000_000,
-    B: 1_000_000_000,
-  };
-
-  const VIEW_COUNT_MULTIPLIERS_JP = {
+  const VIEW_COUNT_MULTIPLIERS = {
+    k: 1_000,
+    thousand: 1_000,
+    m: 1_000_000,
+    million: 1_000_000,
+    b: 1_000_000_000,
+    billion: 1_000_000_000,
     "\u4E07": 10_000, // 万
     "\u5104": 100_000_000, // 億
   };
 
+  const VIEW_COUNT_NUMBER =
+    "^([\\d,.]+)\\s*(thousand|million|billion|[KMB]|[\u4E07\u5104])?\\s*";
+
+  // "1.2M views", "1.2 million views", "123 views", "100万 回視聴", "123回視聴"
+  const VIEW_COUNT_WITH_UNIT = new RegExp(VIEW_COUNT_NUMBER + "(?:views?\\b|回)", "i");
+
+  // "4910", "6.5万", "1.2M": the unit is an icon or is left out
+  const VIEW_COUNT_BARE = new RegExp(VIEW_COUNT_NUMBER + "$", "i");
+
   /**
-   * Parse view count string to a number.
-   * Supports: "16M views", "1.2K views", "123 views",
-   *           "100万 回視聴", "1.2万 回視聴", "123 回視聴"
+   * Parse view count string to a number, or null if it is not a view count.
    */
   function parseViewCount(text) {
     if (!text) return null;
     const trimmed = text.trim();
+    const match =
+      trimmed.match(VIEW_COUNT_WITH_UNIT) || trimmed.match(VIEW_COUNT_BARE);
+    if (!match) return null;
 
-    // English: "1.2M views", "16K views", "123 views"
-    const enMatch = trimmed.match(
-      /^([\d,.]+)\s*([KMB])?\s*views?/i
-    );
-    if (enMatch) {
-      const num = parseFloat(enMatch[1].replace(/,/g, ""));
-      const suffix = enMatch[2] ? enMatch[2].toUpperCase() : null;
-      const multiplier = suffix ? VIEW_COUNT_MULTIPLIERS_EN[suffix] : 1;
-      return Math.round(num * multiplier);
-    }
-
-    // Japanese: "100万 回視聴", "1.2万 回視聴", "123 回視聴"
-    const jpMatch = trimmed.match(
-      /^([\d,.]+)\s*([万億])?\s*回/
-    );
-    if (jpMatch) {
-      const num = parseFloat(jpMatch[1].replace(/,/g, ""));
-      const suffix = jpMatch[2] || null;
-      const multiplier = suffix ? VIEW_COUNT_MULTIPLIERS_JP[suffix] : 1;
-      return Math.round(num * multiplier);
-    }
-
-    // Fallback: try to extract any number
-    const fallback = trimmed.match(/^([\d,.]+)/);
-    if (fallback) {
-      return Math.round(parseFloat(fallback[1].replace(/,/g, "")));
-    }
-
-    return null;
+    const num = parseFloat(match[1].replace(/,/g, ""));
+    if (Number.isNaN(num)) return null;
+    const multiplier = match[2]
+      ? VIEW_COUNT_MULTIPLIERS[match[2].toLowerCase()]
+      : 1;
+    return Math.round(num * multiplier);
   }
 
   // ─── Publish Date Parsing ─────────────────────────────────────────
@@ -182,55 +195,60 @@
 
   // ─── Metadata Extraction ──────────────────────────────────────────
 
+  const isPublishDate = (text) => parsePublishDate(text) !== null;
+  const isViewCountWithUnit = (text) => VIEW_COUNT_WITH_UNIT.test(text);
+  const isBareViewCount = (text) => VIEW_COUNT_BARE.test(text);
+
   /**
-   * Try to extract metadata from the new yt-content-metadata-view-model component.
-   * Used by both ytd-rich-item-renderer (home) and yt-lockup-view-model (sidebar).
+   * Return the label or else the visible text, whichever matches, or null.
    */
-  function extractFromContentMetadataViewModel(element) {
-    const metaView = element.querySelector("yt-content-metadata-view-model");
-    if (!metaView) return null;
-
-    const rows = queryWithFallback(metaView, SELECTORS.metadataRow);
-    // Row 0 = channel name, Row 1 = view count + publish date
-    if (rows.length < 2) return null;
-
-    const texts = queryWithFallback(rows[1], SELECTORS.metadataText);
-    if (texts.length < 2) return null;
-
-    return {
-      viewCountText: texts[0].textContent,
-      publishDateText: texts[texts.length - 1].textContent,
-    };
+  function matchPart({ text, label }, matches) {
+    return [label, text].find(matches) ?? null;
   }
 
   /**
-   * Try to extract metadata from the legacy #metadata-line structure.
-   * Used by ytd-video-renderer (search results) and possibly older ytd-rich-item-renderer.
+   * Read the view count and the publish date from the texts under root.
+   * Either one is null when it is not there.
    */
-  function extractFromMetadataLine(element) {
-    const metadataLine = element.querySelector("#metadata-line");
-    if (!metadataLine) return null;
+  function readMetadata(root) {
+    const parts = collectTexts(root);
 
-    const spans = metadataLine.querySelectorAll("span.inline-metadata-item");
-    if (spans.length < 2) return null;
+    // The date comes last; a title or channel name may also look like one
+    const dateIndex = parts.findLastIndex((part) => matchPart(part, isPublishDate));
+    if (dateIndex === -1) return { viewCountText: null, publishDateText: null };
 
+    // The view count is the closest one before the date
+    let viewCountText = null;
+    for (let i = dateIndex - 1; i >= 0 && viewCountText === null; i--) {
+      viewCountText = matchPart(parts[i], isViewCountWithUnit);
+      // A bare number counts only right before the date, and never in first
+      // place: that is the channel name, which can be a number too
+      if (viewCountText === null && i === dateIndex - 1 && i > 0) {
+        viewCountText = matchPart(parts[i], isBareViewCount);
+      }
+    }
     return {
-      viewCountText: spans[0].textContent,
-      publishDateText: spans[1].textContent,
+      viewCountText,
+      publishDateText: matchPart(parts[dateIndex], isPublishDate),
     };
   }
 
   /**
    * Extract view count and publish date text from a video element.
-   * Returns { viewCountText, publishDateText } or null.
+   * Returns { viewCountText, publishDateText }, or null when there is nothing
+   * to evaluate (playlist, live stream, Short, ad, not rendered yet).
    */
   function extractMetadata(element) {
-    // Try new component structure first (home page, sidebar)
-    const fromViewModel = extractFromContentMetadataViewModel(element);
-    if (fromViewModel) return fromViewModel;
+    const container = findMetadataContainer(element);
+    if (container) {
+      const metadata = readMetadata(container);
+      if (metadata.publishDateText) return metadata;
+    }
 
-    // Fall back to legacy structure (search results)
-    return extractFromMetadataLine(element);
+    // No usable container: read the whole card, but ask for both values, since
+    // a title alone can look like a date ("10年前の話")
+    const metadata = readMetadata(element);
+    return metadata.viewCountText ? metadata : null;
   }
 
   // ─── Filtering Logic ──────────────────────────────────────────────
@@ -304,7 +322,7 @@
    */
   function filterAllVideos() {
     if (!isHomePage()) return;
-    const elements = document.querySelectorAll("ytd-rich-item-renderer");
+    const elements = document.querySelectorAll(VIDEO_CARD);
     elements.forEach(filterElement);
   }
 
@@ -317,7 +335,7 @@
       return;
     }
     activateFilter();
-    const elements = document.querySelectorAll("ytd-rich-item-renderer");
+    const elements = document.querySelectorAll(VIDEO_CARD);
     elements.forEach((el) => {
       el.removeAttribute("data-yt-filtered");
       filterElement(el);
@@ -328,21 +346,21 @@
 
   function handleMutations(mutations) {
     if (!isHomePage()) return;
-    for (const mutation of mutations) {
-      for (const node of mutation.addedNodes) {
+    const cards = new Set();
+    for (const { target, addedNodes } of mutations) {
+      // Content rendered late into a card, or a card reused for another video
+      const parent =
+        target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+      const card = parent?.closest(VIDEO_CARD);
+      if (card) cards.add(card);
+
+      for (const node of addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
-
-        if (node.tagName === "YTD-RICH-ITEM-RENDERER") {
-          filterElement(node);
-          continue;
-        }
-
-        const children = node.querySelectorAll
-          ? node.querySelectorAll("ytd-rich-item-renderer")
-          : [];
-        children.forEach(filterElement);
+        if (node.matches(VIDEO_CARD)) cards.add(node);
+        node.querySelectorAll(VIDEO_CARD).forEach((el) => cards.add(el));
       }
     }
+    cards.forEach(filterElement);
   }
 
   const observer = new MutationObserver(handleMutations);
@@ -350,6 +368,7 @@
   function startObserver() {
     observer.observe(document.body, {
       childList: true,
+      characterData: true,
       subtree: true,
     });
   }
