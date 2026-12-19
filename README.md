@@ -61,7 +61,7 @@ The extension uses a content script that:
 
 1. Detects when you are on the YouTube home page (`/`)
 2. Observes the DOM for video card elements (`ytd-rich-item-renderer`)
-3. Extracts view count and publish date from each video's metadata
+3. Extracts view count and publish date from each video's metadata by reading the text itself, so it keeps working when YouTube renames its CSS classes (BEM, camelCase, snake_case, hashed, ...) or rearranges the rows
 4. Applies filter rules based on your settings
 5. Hides or shows videos using CSS `data-yt-filtered` attributes
 6. Listens for YouTube's SPA navigation events to activate/deactivate filtering on page transitions
@@ -78,8 +78,18 @@ youtube-home-filter/
 ├── popup.js           # Popup logic and settings management
 ├── popup.css          # Popup styles
 ├── icons/             # Extension icons (16, 48, 128px)
+├── tests/             # Tests that run content.js against YouTube-like markup
 └── docs/screenshots/  # Documentation screenshots
 ```
+
+## Development
+
+```bash
+npm install
+npm test
+```
+
+After changing the code, reload the extension on `chrome://extensions/` and then reload the open YouTube tabs.
 
 ## License
 
